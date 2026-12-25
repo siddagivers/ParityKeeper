@@ -1,25 +1,15 @@
-# ParityKeeper v1.2 — Windows Data-Safety Update
+# ParityKeeper v1.3.0 for Windows
 
-**Important:** This v1.2 release corrects the case-sensitive filename issue, adds second-pass SHA256 verification before committing new recovery groups, protects damaged-file quarantine, logs GUI operations to persistent rotating files, clarifies confirmation of inventory-only deletions, and validates mirror inventories. It records diagnostic job state and adds a read-only **Review leftover PAR2** button.
+Run the built-in engine test before working with an archive. Keep a second copy of your files and the complete hidden `.paritykeeper` folder. This application protects files in place. Copy or synchronize your second drive separately.
 
-**Upgrading from v1.1:** no need to regenerate all existing PAR2 sets. When you open an old archive and run Scan, its `NOCASE` inventory is converted to `BINARY` path matching; the complete SQLite database is backed up first as `snapshots/inventory_before_case_migration_<UUID>.sqlite3`. Ensure the archive has free disk space before migrating. Do not mix concurrent Windows and Linux access to the same archive. Before updating real backup drives, run the built-in **Test MultiPar** on the target OS with its installed real recovery executable.
+## Upgrading and restoring
 
-For an issue-by-issue implementation audit and all remaining limitations, see **Documentation/ParityKeeper_v1.2_Code_Audit_and_Fixes.md** in the complete distribution. The older v1.1 instructions follow for general workflows; wherever they describe outdated behavior, the v1.2 audit takes precedence.
-
----
-
-# ParityKeeper v1.1 — Windows PAR2 archive guardian
-
-A Windows desktop GUI for managing a changing archival folder with **MultiPar**.
-This application does **not** implement its own error-correction engine: all PAR2
-creation, verification, and repair is performed by MultiPar's `par2j64.exe`.
-No external Python packages are needed to run the GUI.
-
-**Important:** Run **Test MultiPar** before using this with real backups. The
-application workflows were tested with a simulated command-line utility during
-development; the real Windows MultiPar binary was not executable in the build
-environment. Do not rely on this as your only backup until you have tested a
-real corruption/recovery cycle on disposable files.
+- Run **Scan for changes** to open the existing inventory. v1.1 path matching migrates to exact case with a separate SQLite backup. Existing v1.2 sets remain usable. Newly created and rebuilt sets record recovery file sizes and SHA-256 hashes.
+- Run **CRC / SHA256 check** before repair. Resolve read errors first. Select all damaged files in the chosen group, including any hidden by a filter. A mismatch may be an intentional edit. Review the paths before restoring.
+- The engine works in a temporary directory on the archive disk. Only selected and verified results are installed. ParityKeeper saves and checks a copy of each damaged original under `.paritykeeper/quarantine/`. Plan space for the staged group, the engine's working files and saved originals.
+- Empty files use the inventory alone. A group of empty files has no PAR2 volume. Retired and incomplete sets stay on disk. Use **Review leftover PAR2** for a list. A retained set can still be useful with an older inventory snapshot.
+- Keep the archive still during each operation. Installation is atomic per file on supported local filesystems. After an interruption or an unresolved issue, check the activity log and repeat the checksum scan. Run **Verify PAR sets** to check recovery files.
+- See the [backup and recovery review](https://github.com/siddagivers/ParityKeeper/blob/v1.3.0/Documentation/Backup_and_Restore_v1.3.0.md) for limitations and the full change list.
 
 ## Installing and starting
 
@@ -27,7 +17,7 @@ real corruption/recovery cycle on disposable files.
    <https://github.com/Yutaka-Sawada/MultiPar/releases>
 2. Install Python for Windows 3.10 or newer from <https://www.python.org/downloads/windows/>.
    Enable **Add Python to PATH**. The standard Python installer includes Tkinter.
-3. Extract `ParityKeeper_Windows_v1.1.zip` and double-click `Start_ParityKeeper.bat`.
+3. Extract `ParityKeeper-Windows-v1.3.0.zip` and double-click `Start_ParityKeeper.bat`.
 4. Select your backup folder (e.g. `E:\Backup`) and `par2j64.exe` (normally
    `C:\Program Files\MultiPar\par2j64.exe`; browse if installed elsewhere).
 5. Click **Test MultiPar**. It uses a disposable temporary folder, creates PAR2,
@@ -40,8 +30,7 @@ real corruption/recovery cycle on disposable files.
 
 Run `Build_Windows_EXE.bat` on **Windows** with Python installed. It installs
 PyInstaller and produces `dist\ParityKeeper.exe`. You can then run the EXE
-without Python, but **MultiPar must still be installed separately**. A prebuilt
-Windows EXE is not included in this archive.
+without Python, but **MultiPar must still be installed separately**. The GitHub release also includes a standalone executable.
 
 ## How to use the buttons
 
@@ -56,7 +45,7 @@ Windows EXE is not included in this archive.
 | **Compare mirror** | Compare the two drives' **saved inventory baselines**, read-only. Finds files only in one inventory or different saved SHA256 values. **Does not copy or checksum the mirror's current bytes.** |
 | **STOP** | Stop the current operation. Groups already verified and committed remain protected. Run Scan again to resume. |
 
-## New in v1.1: CPU-thread sliders, time estimates and hover help
+## CPU thread sliders, time estimates and hover help
 
 **Two independent sliders in Recovery Settings**, each from **1 to 10**:
 
@@ -143,8 +132,7 @@ carry over. Do not run v1.0 and v1.1 against the same archive simultaneously.
 - Settings are editable at the top of the app, and apply to **new/rebuilt**
   recovery sets. Old sets keep their original redundancy unless regenerated.
 - A PAR2 set is always **created in a fresh folder, verified, then switched
-  in SQLite**. The older recovery set is deleted only after a verified new set
-  is committed. An edit/delete can require temporarily storing both versions.
+  in SQLite**. The previous set stays on disk after the switch.
 
 ### Data format and folder layout
 
@@ -163,7 +151,7 @@ E:\Backup\
             <unique-set-ID>\
                 data.par2
                 data.vol....par2
-        quarantine\             damaged originals kept by MultiPar /b
+        quarantine\             verified copies of damaged originals
 ```
 
 The `.paritykeeper` directory is excluded from the data scan. Its SQLite
@@ -206,9 +194,7 @@ content. If needed, apply a smaller PAR percentage to the tight mirror drive.
 - The tool does not delete files from your source folders on approval of
   **MISSING**; the files must already be absent. It removes their inventory
   entries and regenerates parity for remaining group members.
-- On repair, MultiPar `/b` retains damaged originals, and ParityKeeper moves
-  newly created backup copies to `.paritykeeper\quarantine` when it can
-  identify them. These are **not** automatically deleted.
+- Repair checks staged results and verifies the installed bytes again.
 - Do not alter/copy over source data while creating or verifying parity;
   ParityKeeper checks size and timestamps while hashing and after creation,
   and aborts if they change.

@@ -1,21 +1,20 @@
-# ParityKeeper v1.2 — Debian Data-Safety Update
+# ParityKeeper v1.3.0 for Debian
 
-**Important:** This v1.2 release corrects the case-sensitive filename issue, adds second-pass SHA256 verification before committing new recovery groups, protects damaged-file quarantine, logs GUI operations to persistent rotating files, clarifies confirmation of inventory-only deletions, and validates mirror inventories. It records diagnostic job state and adds a read-only **Review leftover PAR2** button.
+Run the built-in engine test before working with an archive. Keep a second copy of your files and the complete hidden `.paritykeeper` folder. This application protects files in place. Copy or synchronize your second drive separately.
 
-**Upgrading from v1.1:** no need to regenerate all existing PAR2 sets. When you open an old archive and run Scan, its `NOCASE` inventory is converted to `BINARY` path matching; the complete SQLite database is backed up first as `snapshots/inventory_before_case_migration_<UUID>.sqlite3`. Ensure the archive has free disk space before migrating. Do not mix concurrent Windows and Linux access to the same archive. Before updating real backup drives, run the built-in **Test PAR2** on the target OS with its installed real recovery executable.
+## Upgrading and restoring
 
-For an issue-by-issue implementation audit and all remaining limitations, see **Documentation/ParityKeeper_v1.2_Code_Audit_and_Fixes.md** in the complete distribution. The older v1.1 instructions follow for general workflows; wherever they describe outdated behavior, the v1.2 audit takes precedence.
-
----
-
-# ParityKeeper v1.1 — Debian/Linux native GUI
-
-ParityKeeper is a Tkinter GUI around Debian's **par2cmdline** program (`par2`). It protects user-selected backup folders with PAR2 redundancy, a SQLite inventory, SHA-256 and CRC32 checksums, and explicitly approved update/repair actions. It does **not** replace a second independent backup.
+- Run **Scan for changes** to open the existing inventory. v1.1 path matching migrates to exact case with a separate SQLite backup. Existing v1.2 sets remain usable. Newly created and rebuilt sets record recovery file sizes and SHA-256 hashes.
+- Run **CRC / SHA256 check** before repair. Resolve read errors first. Select all damaged files in the chosen group, including any hidden by a filter. A mismatch may be an intentional edit. Review the paths before restoring.
+- The engine works in a temporary directory on the archive disk. Only selected and verified results are installed. ParityKeeper saves and checks a copy of each damaged original under `.paritykeeper/quarantine/`. Plan space for the staged group, the engine's working files and saved originals.
+- Empty files use the inventory alone. A group of empty files has no PAR2 volume. Retired and incomplete sets stay on disk. Use **Review leftover PAR2** for a list. A retained set can still be useful with an older inventory snapshot.
+- Keep the archive still during each operation. Installation is atomic per file on supported local filesystems. After an interruption or an unresolved issue, check the activity log and repeat the checksum scan. Run **Verify PAR sets** to check recovery files.
+- See the [backup and recovery review](https://github.com/siddagivers/ParityKeeper/blob/v1.3.0/Documentation/Backup_and_Restore_v1.3.0.md) for limitations and the full change list.
 
 ## Installation (Debian 13 or Debian 12, graphical desktop)
 
 ```bash
-sudo apt install ./paritykeeper_1.1.0-1_all.deb
+sudo apt install ./paritykeeper_1.3.0-1_all.deb
 paritykeeper
 ```
 
@@ -47,13 +46,13 @@ Settings: `~/.config/paritykeeper/settings.json` (or `$XDG_CONFIG_HOME/paritykee
 
 ## Windows and Linux interoperability
 
-The SQLite inventory schema and `.paritykeeper/par2/` folder layout come from the Windows v1.1 release. **PAR2 format is portable**, but differences in filename encoding, Windows path separators, case-sensitive names, and native engine implementations can prevent a Linux PAR2 program from opening or correctly resolving *some* sets created using Windows MultiPar. Before using Linux ParityKeeper on an existing Windows-managed archive, create a complete copy of a **small** example (both source files and their `.paritykeeper` group), and run Linux PAR2 verification and recovery against the copy. Do not use Rebuild/Apply on an existing Windows archive until you have established compatibility. Linux is case-sensitive; the original inventory schema treats names case-insensitively, so avoid filenames that differ only by case.
+The SQLite inventory schema and `.paritykeeper/par2/` folder layout come from the Windows v1.1 release. **PAR2 format is portable**, but differences in filename encoding, Windows path separators, case-sensitive names, and native engine implementations can prevent a Linux PAR2 program from opening or correctly resolving *some* sets created using Windows MultiPar. Before using Linux ParityKeeper on an existing Windows-managed archive, create a complete copy of a **small** example (both source files and their `.paritykeeper` group), and run Linux PAR2 verification and recovery against the copy. Do not use Rebuild/Apply on an existing Windows archive until you have established compatibility. Linux supports case-distinct names that an ordinary Windows volume cannot represent together.
 
 ## Safety and limitations
 
 - This program uses a real **external recovery engine** (`par2`). It is **not a backup/mirroring tool** and never substitutes for your 8 TB mirror. PAR2 redundancy cannot restore an entirely missing giant video if its size exceeds the saved redundancy capacity.
 - Par2's exit codes are numeric **not bit flags**: 0 success, 1 damaged but repair possible, 2 repair impossible, 3–8 various failures. This Debian version handles these differently from MultiPar on Windows.
-- `par2` normally keeps backups of damaged originals (if produced); ParityKeeper relocates newly created `<filename>.<number>` backups to `.paritykeeper/quarantine/`. It does **not** use the Windows-specific MultiPar `/b` option or pass `-p` (purge).
+- PAR2 works on temporary copies. ParityKeeper manages quarantine separately.
 - To avoid inventing performance figures, ETA comes from measured work. A checksum scan knows its byte total; PAR2 operations estimate remaining work from source sizes and reported progress. Estimates may change with HDD seek patterns.
 - PAR2 operations process recovery sets **sequentially**. Moving a large number of small files into one PAR2 group may be inefficient; adjust group size/count settings.
 - The PAR2 index and volumes are on the **same** disk by default, so physical disk failure can lose both the data and recovery blocks. Keep a separate mirror.
@@ -64,6 +63,7 @@ The SQLite inventory schema and `.paritykeeper/par2/` folder layout come from th
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 build_package.py
 ```
 
 The automated test suite uses a **simulated** PAR2 executable, not real parity data. The GUI **Test PAR2** button is the required real-engine functional test after installing on Debian.

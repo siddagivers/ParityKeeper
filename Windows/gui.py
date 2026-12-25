@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import sqlite3
 import sys
 import threading
 import tkinter as tk
@@ -741,7 +742,8 @@ class Window(tk.Tk):
             if not messagebox.askyesno('Critical: approve baseline update',
                                        f'New files: {n_new}\nModified file contents: {n_edit}\n'
                                        f'Intentionally deleted: {n_del}\n\n'
-                                       'Approving a missing file removes its INVENTORY entry only; '                                       'it does NOT delete disk files (already missing). '                                       'An accepted edit/deletion changes the active baseline. Retired PAR files stay on disk. '
+                                       'Approval removes missing files from the inventory. No source file is deleted. '
+                                       'Accepted edits and deletions change the baseline. Retired PAR files stay on disk. '
                                        'Do NOT approve suspicious modifications or missing files caused by disk problems.\n\n' +
                                        estimate_msg + '\n\nHave you confirmed these changes are intentional?', parent=self):
                 return
@@ -753,6 +755,14 @@ class Window(tk.Tk):
         payload = [engine.dataclasses.replace(x) for x in self.changes]
         self._start('Apply changes', engine.apply_changes, root, payload, self._thread_options(), exe)
 
+    def _read_inventory(self, root, sql):
+        try:
+            with engine.db(root, initialize=False) as conn:
+                return conn.execute(sql).fetchall()
+        except (OSError, sqlite3.Error, engine.SafetyError) as exc:
+            messagebox.showerror('Cannot read inventory', str(exc), parent=self)
+            return None
+
     def check(self):
         root = self._folder()
         if not root:
@@ -760,8 +770,10 @@ class Window(tk.Tk):
         if not (root / engine.META / 'inventory.sqlite3').exists():
             messagebox.showinfo('No inventory', 'Run Scan and protect files before CRC check.')
             return
-        with engine.db(root, initialize=False) as conn:
-            count, total_bytes = conn.execute('SELECT COUNT(*),COALESCE(SUM(size),0) FROM files').fetchone()
+        rows = self._read_inventory(root, "SELECT COUNT(*),COALESCE(SUM(size),0) FROM files")
+        if not rows:
+            return
+        count, total_bytes = rows[0]
         if not messagebox.askyesno('Full disk integrity scan',
                                    f'This reads {engine.fmt_size(total_bytes)} across {count:,} tracked files '
                                    '(SHA256 + CRC32).\n'
@@ -782,17 +794,21 @@ class Window(tk.Tk):
             messagebox.showinfo('No files selected', 'Run CRC check, then tick files to restore.')
             return
         selected_groups = {x.group for x in affected}
-        with engine.db(root, initialize=False) as conn:
-            group_sizes = {row['id']: row['total_bytes'] for row in
-                           conn.execute("SELECT id,total_bytes FROM sets WHERE state='active'")}
+        rows = self._read_inventory(root, "SELECT id,total_bytes FROM sets WHERE state='active'")
+        if not rows:
+            return
+        group_sizes = dict(rows)
         planned_work = 5 * sum(group_sizes.get(g, 0) for g in selected_groups)
+        if any(x.kind == 'UNREADABLE' for x in affected):
+            messagebox.showerror('Read error', 'Resolve read errors and run the checksum check again.')
+            return
         if not messagebox.askyesno('Repair selected files',
                                    f'Repair {len(affected)} selected files from PAR2?\n'
                                    f'Affected recovery groups: {len(selected_groups)}. '
                                    f'Estimated I/O and hashing work: {engine.fmt_size(planned_work)}.\n'
                                    f'{self._estimate_text(planned_work, "Repair checked files")}\n\n'
                                    'MultiPar repairs entire recovery GROUPS, not individual files. '
-                                   'All damaged files in a chosen group must be selected.\n'
+                                   'Select all damaged files in a chosen group, including those hidden by filters.\n'
                                    'Repair needs temporary disk space for the group and saved originals.\n'
                                    'Only checked files are restored. Damaged originals are kept in '
                                    '.paritykeeper/quarantine. Read errors must be resolved first.\n\n'
@@ -809,8 +825,10 @@ class Window(tk.Tk):
         if not (root / engine.META / 'inventory.sqlite3').is_file():
             messagebox.showinfo('No inventory', 'Run Scan and apply protection first.')
             return
-        with engine.db(root, initialize=False) as conn:
-            count, total = conn.execute("SELECT COUNT(*),COALESCE(SUM(total_bytes),0) FROM sets WHERE state='active'").fetchone()
+        rows = self._read_inventory(root, "SELECT COUNT(*),COALESCE(SUM(total_bytes),0) FROM sets WHERE state='active'")
+        if not rows:
+            return
+        count, total = rows[0]
         if not messagebox.askyesno('Verify PAR files',
                                    f'Verify {count:,} PAR2 recovery sets with source data totalling '
                                    f'{engine.fmt_size(total)}?\n'
@@ -866,7 +884,7 @@ class Window(tk.Tk):
             return
         try:
             dirs = engine.list_orphan_par_dirs(root)
-        except (OSError, engine.SafetyError) as exc:
+        except (OSError, sqlite3.Error, engine.SafetyError) as exc:
             messagebox.showerror('Review leftover PAR2', str(exc), parent=self)
             return
         if not dirs:
@@ -908,7 +926,15 @@ class Window(tk.Tk):
 if __name__ == '__main__':
     try:
         app = Window()
-        app.mainloop()
+        if sys.argv[1:] == ['--smoke-test']:
+            app.withdraw()
+            app.update_idletasks()
+            app.root_var.set('')
+            if len(app.trees) != 3 or not app.locations:
+                raise RuntimeError('GUI initialization incomplete')
+            app.destroy()
+        else:
+            app.mainloop()
     except Exception:
         traceback.print_exc()
         raise

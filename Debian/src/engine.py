@@ -76,7 +76,7 @@ def file_path(root: Path, rel: str, *, allow_metadata: bool = False) -> Path:
     Test with path components, not a string prefix: /archive-other must never
     be confused with /archive. A hostile or corrupt inventory must fail closed.
     """
-    if (not isinstance(rel, str) or not rel or '\x00' in rel or '\\' in rel or
+    if (not isinstance(rel, str) or not rel or any(c in rel for c in ('\x00', '\\', '\n', '\r', '*', '?')) or
             rel.startswith('/') or any(x in ('', '.', '..') for x in rel.split('/')) or
             (os.name == 'nt' and ':' in rel)):
         raise SafetyError(f'Unsafe inventory path: {rel!r}')
@@ -160,7 +160,11 @@ def open_db(root: Path, *, initialize: bool = True) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=60000')
     if exists:
-        tables = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
+        try:
+            tables = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
+        except sqlite3.Error:
+            conn.close()
+            raise
         if not {'files', 'sets'} <= tables.keys():
             conn.close()
             raise SafetyError('Missing inventory tables. Check the drive and inventory snapshots.')
@@ -280,11 +284,13 @@ def archive_lock(root: Path):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def exclusive_archive(fn):
+def exclusive_archive(fn=None, *, allow_new=False):
+    if fn is None:
+        return functools.partial(exclusive_archive, allow_new=allow_new)
     @functools.wraps(fn)
     def wrapped(root, *args, **kwargs):
         root = root.resolve(strict=True)
-        if fn.__name__ != 'scan_changes' and not metadata(root, 'inventory.sqlite3').is_file():
+        if not allow_new and not metadata(root, 'inventory.sqlite3').is_file():
             raise SafetyError('Missing inventory. Check the selected archive and run Scan first.')
         with archive_lock(root):
             return fn(root, *args, **kwargs)
@@ -338,7 +344,7 @@ def iterate_files(root: Path, cancel: threading.Event, emit: Callable) -> Iterab
         raise SafetyError(f'{len(errors)} folder/file access error(s). Scan incomplete; no changes/deletions allowed.')
 
 
-@exclusive_archive
+@exclusive_archive(allow_new=True)
 def scan_changes(root: Path, cancel: threading.Event, emit: Callable) -> list[Item]:
     """Metadata-only scan. Intentionally NEVER trusts mtimes as integrity proof."""
     with db(root) as conn:
@@ -389,7 +395,7 @@ def scan_changes(root: Path, cancel: threading.Event, emit: Callable) -> list[It
 def digest(path: Path, cancel: threading.Event, on_bytes=None, *, sink=None) -> tuple[int, int, str, str]:
     """SHA-256 and CRC32 in the same streaming read; detect writes during hashing."""
     before = path.stat()
-    if not path.is_file():
+    if not stat.S_ISREG(before.st_mode):
         raise SafetyError(f'Not a regular file: {path}')
     sha = hashlib.sha256()
     crc = 0
@@ -765,7 +771,7 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
                 raise SafetyError(f'Deleted item no longer tracked: {item.path}. Rescan.')
             require_missing(root, item.path)
             affected.setdefault(old['set_id'], [])
-        # Estimate ~one full read for hashing and two for PAR2 create+verify.
+        # Estimate hashing, PAR2 create/verify and final source re-hash.
         # An existing set is re-read to validate unchanged members before updating.
         full_io = sum(x.size for x in additions)
         for sid, changed in affected.items():
@@ -901,7 +907,16 @@ def crc_check(root: Path, cancel: threading.Event, emit: Callable) -> list[Item]
                 if total % 250 == 0:
                     conn.commit()
         conn.commit()
+        broken = conn.execute('''SELECT f.path FROM files f LEFT JOIN sets s ON f.set_id=s.id
+                                 WHERE s.id IS NULL OR s.state<>'active' LIMIT 1''').fetchone()
+        if broken:
+            raise SafetyError(f'No active recovery set for {broken[0]}. Check inventory snapshots.')
         for rec in conn.execute("SELECT * FROM sets WHERE state='active'"):
+            check_cancel(cancel)
+            counts = conn.execute('SELECT COUNT(*),COALESCE(SUM(size),0) FROM files WHERE set_id=?',
+                                  (rec['id'],)).fetchone()
+            if tuple(counts) != (rec['file_count'], rec['total_bytes']) or not counts[0]:
+                raise SafetyError(f'Inconsistent membership in set {rec["id"]}. Check inventory snapshots.')
             problem = recovery_problem(root, conn, rec, cancel)
             if problem:
                 issue = Item('PAR_MISSING', f'[PAR set {rec["id"]}]', rec['total_bytes'], rec['id'],
@@ -953,7 +968,7 @@ def verify_all_par(root: Path, exe: str, cancel: threading.Event, emit: Callable
 
 
 def list_orphan_par_dirs(root: Path) -> list[Path]:
-    """Report unknown PAR2 directories; NEVER remove automatically on startup.
+    """Report retired or unknown PAR2 directories for manual review.
 
     Uncommitted directories can be useful for recovery after power failure.
     """

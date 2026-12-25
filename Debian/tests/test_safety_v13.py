@@ -234,6 +234,13 @@ class SafetyV13(FakeCase):
             self.repair(issues)
         self.assertEqual(self.a.read_bytes(), b'damaged')
 
+    def test_partial_inventory_is_not_reported_as_healthy(self):
+        self.protect()
+        with e.db(self.root) as db:
+            db.execute("DELETE FROM files WHERE path='two'")
+        with self.assertRaisesRegex(e.SafetyError, 'membership'):
+            self.check()
+
     def test_checkpoint_retains_only_successful_batches(self):
         self.a.write_bytes(b'a')
         self.b.write_bytes(b'b')

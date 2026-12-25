@@ -1,5 +1,14 @@
 # ParityKeeper Changelog
 
+## v1.3.0
+
+- Restore into temporary copies and check all group members against SHA-256 and CRC32 before installation. Verify the saved original before replacing a damaged file.
+- Stop stale approvals after a folder, inventory, group or observed file changes. Require a complete checksum scan after a failed scan.
+- Track the size and SHA-256 of every new recovery volume. Keep retired sets for manual review.
+- Preserve migration copies during snapshot rotation. Close SQLite backup handles promptly and open comparison databases in read-only mode.
+- Handle empty files from inventory, reject ambiguous PAR2 names and test missing-file recovery with both native engines.
+- Test both packaged GUIs, including the Debian installation and Windows executable.
+
 ## v1.2.0 — 19 October 2026
 
 - Migrated file inventory primary keys and scan table from SQLite NOCASE to BINARY with preserved pre-migration database copy.

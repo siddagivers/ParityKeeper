@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine
+import fake_cli
 import progress
 
 FAKE = str(Path(__file__).with_name('fake_par2j.py'))
@@ -14,7 +15,7 @@ OPTS = dict(small_pct=12, large_pct=8, small_mb=1, group_mb=16,
             max_files=20, small_threads=9, large_threads=2)
 
 
-class V11Tests(unittest.TestCase):
+class V11Tests(fake_cli.FakeCase):
     def test_thread_limits(self):
         self.assertEqual(engine.thread_count('small', OPTS), 9)
         self.assertEqual(engine.thread_count('large', OPTS), 2)

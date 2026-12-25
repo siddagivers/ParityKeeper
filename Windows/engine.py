@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import collections
 import functools
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import dataclasses
 import datetime as dt
 import hashlib
@@ -15,8 +15,10 @@ import json
 import math
 import progress as progresslib
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import queue
+import stat
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -48,6 +50,9 @@ class Item:
     group: str = ''
     detail: str = ''
     selected: bool = True
+    archive: tuple | None = None
+    scan_mtime: int | None = None
+    observed_sha: str | None = None
 
 
 def fmt_size(n: int) -> str:
@@ -60,7 +65,11 @@ def fmt_size(n: int) -> str:
 
 
 def normalize(path: str) -> str:
-    return path.replace('\\', '/')
+    return path.replace(os.sep, '/')
+
+
+def _linked(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def file_path(root: Path, rel: str, *, allow_metadata: bool = False) -> Path:
@@ -81,7 +90,15 @@ def file_path(root: Path, rel: str, *, allow_metadata: bool = False) -> Path:
     candidate = root_resolved
     for component in rel.split('/'):
         candidate = candidate / component
-        if candidate.is_symlink() or (hasattr(candidate, 'is_junction') and candidate.is_junction()):
+        if os.name == 'nt' and (component.endswith((' ', '.')) or
+                                (os.path.isreserved(component) if hasattr(os.path, 'isreserved') else
+                                 PureWindowsPath(component).is_reserved())):
+            raise SafetyError(f'Unsafe Windows filename: {rel!r}')
+        try:
+            st = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if _linked(st):
             raise SafetyError(f'Symlink/junction in protected path: {rel!r}')
     if not candidate.resolve(strict=False).is_relative_to(root_resolved):
         raise SafetyError(f'Protected path escapes selected archive: {rel!r}')
@@ -100,19 +117,55 @@ def par_index_file(root: Path, rel: str) -> Path:
     return file_path(root, rel, allow_metadata=True)
 
 
+def metadata(root, name=''):
+    rel = META + ('/' + name if name else '')
+    return file_path(root, rel, allow_metadata=True)
+
+
+def archive_identity(root):
+    inventory = metadata(root, 'inventory.sqlite3')
+    st = inventory.stat()
+    return (str(root.resolve()), st.st_dev, st.st_ino)
+
+
+def require_origin(root, items):
+    identity = archive_identity(root)
+    if any(item.archive != identity for item in items):
+        raise SafetyError('Results belong to a different archive or inventory. Scan again.')
+
+
+def require_missing(root, rel):
+    try:
+        file_path(root, rel).lstat()
+    except FileNotFoundError:
+        return
+    raise SafetyError(f'File has reappeared. Rescan before removing or restoring {rel}')
+
+
 def open_db(root: Path, *, initialize: bool = True) -> sqlite3.Connection:
-    meta = root / META
+    meta = metadata(root)
+    inventory = metadata(root, 'inventory.sqlite3')
     if initialize:
         meta.mkdir(exist_ok=True)
-        (meta / 'par2').mkdir(exist_ok=True)
-        (meta / 'snapshots').mkdir(exist_ok=True)
-        (meta / 'quarantine').mkdir(exist_ok=True)
-    else:
-        if not (meta / 'inventory.sqlite3').is_file():
-            raise FileNotFoundError('No ParityKeeper inventory in selected folder')
-    conn = sqlite3.connect(meta / 'inventory.sqlite3', timeout=60)
+        for directory in ('par2', 'snapshots', 'quarantine'):
+            metadata(root, directory).mkdir(exist_ok=True)
+    for suffix in ('-wal', '-journal', '-shm'):
+        metadata(root, 'inventory.sqlite3' + suffix)
+    if not inventory.is_file() and (not initialize or any((meta / d).is_dir() and
+            next((meta / d).iterdir(), None) is not None for d in ('par2', 'snapshots'))):
+        raise SafetyError('Inventory missing. Check the drive and restore the inventory before continuing.')
+    if inventory.is_file() and (inventory.stat().st_size == 0 or inventory.stat().st_nlink > 1):
+        raise SafetyError('Inventory is empty or linked. Check the archive and its snapshots.')
+    mode = 'rwc' if initialize else 'ro'
+    conn = sqlite3.connect(inventory.as_uri() + '?mode=' + mode, uri=True, timeout=60)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=60000')
+    if not initialize:
+        schema = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'").fetchone()
+        if not schema or 'COLLATE NOCASE' in schema[0].upper():
+            conn.close()
+            raise SafetyError('Missing or legacy inventory schema. Check the archive and run Scan first.')
+        return conn
     conn.execute('PRAGMA journal_mode=DELETE')
     conn.execute('PRAGMA synchronous=FULL')
     conn.execute('PRAGMA foreign_keys=ON')
@@ -137,6 +190,13 @@ def open_db(root: Path, *, initialize: bool = True) -> sqlite3.Connection:
       verified_at TEXT
     );
     CREATE INDEX IF NOT EXISTS files_by_set ON files(set_id);
+    CREATE TABLE IF NOT EXISTS recovery_files(
+      set_id TEXT NOT NULL REFERENCES sets(id),
+      name TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      PRIMARY KEY(set_id,name)
+    );
     CREATE TABLE IF NOT EXISTS events(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       when_utc TEXT NOT NULL,
@@ -148,15 +208,11 @@ def open_db(root: Path, *, initialize: bool = True) -> sqlite3.Connection:
     # backup before atomically changing the primary-key collation to BINARY.
     schema = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'").fetchone()[0]
     if 'COLLATE NOCASE' in schema.upper():
-        if not initialize:
-            conn.close()
-            raise SafetyError('Older case-insensitive inventory detected. Open the archive and run Scan '
-                              'to migrate it safely before comparing inventories.')
         snapshot_dir = meta / 'snapshots'
         snapshot_dir.mkdir(exist_ok=True)
         backup_path = snapshot_dir / f'inventory_before_case_migration_{uuid.uuid4().hex}.sqlite3'
         try:
-            with sqlite3.connect(backup_path) as backup:
+            with closing(sqlite3.connect(backup_path)) as backup:
                 conn.backup(backup)
             conn.execute('BEGIN IMMEDIATE')
             conn.execute('''CREATE TABLE files_case_sensitive(
@@ -191,9 +247,12 @@ def db(root: Path, *, initialize: bool = True):
 @contextmanager
 def archive_lock(root: Path):
     """Cross-process exclusive access; never run two protection jobs on a disk."""
-    directory = root / META
+    directory = metadata(root)
     directory.mkdir(exist_ok=True)
-    with (directory / 'operation.lock').open('a+b') as fh:
+    lock = metadata(root, 'operation.lock')
+    if lock.exists() and lock.stat().st_nlink > 1:
+        raise SafetyError('Archive lock has multiple links')
+    with lock.open('a+b') as fh:
         fh.seek(0, os.SEEK_END)
         if fh.tell() == 0:
             fh.write(b'0')
@@ -221,6 +280,9 @@ def archive_lock(root: Path):
 def exclusive_archive(fn):
     @functools.wraps(fn)
     def wrapped(root, *args, **kwargs):
+        root = root.resolve(strict=True)
+        if fn.__name__ != 'scan_changes' and not metadata(root, 'inventory.sqlite3').is_file():
+            raise SafetyError('Missing inventory. Check the selected archive and run Scan first.')
         with archive_lock(root):
             return fn(root, *args, **kwargs)
     return wrapped
@@ -253,13 +315,15 @@ def iterate_files(root: Path, cancel: threading.Event, emit: Callable) -> Iterab
                     if ent.name.lower() == META and here == root:
                         continue
                     try:
-                        if ent.is_symlink() or (hasattr(ent, "is_junction") and ent.is_junction()):
+                        if ent.is_symlink() or (os.name == 'nt' and _linked(ent.stat(follow_symlinks=False))):
                             continue  # no junction/links, which can escape the root
                         if ent.is_dir(follow_symlinks=False):
                             stack.append(Path(ent.path))
                         elif ent.is_file(follow_symlinks=False):
                             st = ent.stat(follow_symlinks=False)
                             rel = normalize(os.path.relpath(ent.path, root))
+                            if any(c in rel for c in ('\\', '\n', '\r', '*', '?')):
+                                raise SafetyError(f'Unsupported PAR2 filename {rel!r}. Scan incomplete.')
                             yield rel, st.st_size, st.st_mtime_ns
                     except OSError as exc:
                         errors.append(f'{ent.path}: {exc}')
@@ -298,22 +362,28 @@ def scan_changes(root: Path, cancel: threading.Event, emit: Callable) -> list[It
                 raise SafetyError('Duplicate path during scan. No inventory changes were applied.') from exc
         check_cancel(cancel)
         changes = []
-        for row in conn.execute('''SELECT s.path, s.size FROM seen s LEFT JOIN files f ON f.path=s.path
+        identity = archive_identity(root)
+        for row in conn.execute('''SELECT s.path, s.size, s.mtime_ns FROM seen s LEFT JOIN files f ON f.path=s.path
                     WHERE f.path IS NULL ORDER BY s.path'''):
-            changes.append(Item('NEW', row['path'], row['size']))
-        for row in conn.execute('''SELECT s.path, s.size, f.set_id FROM seen s JOIN files f ON f.path=s.path
+            changes.append(Item('NEW', row['path'], row['size'], archive=identity, scan_mtime=row['mtime_ns']))
+        for row in conn.execute('''SELECT s.path, s.size, s.mtime_ns, f.set_id FROM seen s JOIN files f ON f.path=s.path
                     WHERE s.size<>f.size OR s.mtime_ns<>f.mtime_ns ORDER BY s.path'''):
             changes.append(Item('CHANGED', row['path'], row['size'], row['set_id'],
-                                'Not automatically accepted: may be corruption', selected=False))
+                                'Review for corruption before accepting', selected=False, archive=identity, scan_mtime=row['mtime_ns']))
         for row in conn.execute('''SELECT f.path, f.size, f.set_id FROM files f LEFT JOIN seen s ON s.path=f.path
                     WHERE s.path IS NULL ORDER BY f.path'''):
             changes.append(Item('MISSING', row['path'], row['size'], row['set_id'],
-                                'Confirm intentional deletion; otherwise keep for repair', selected=False))
+                                'Remove from inventory only if intentional', selected=False, archive=identity))
+        if os.name == 'nt':
+            for item in changes:
+                if item.kind == 'MISSING' and file_path(root, item.path).is_file():
+                    raise SafetyError(f'Case-only rename or filename alias detected for {item.path}. '
+                                      'Restore the original spelling, then rescan.')
         emit('status', f'Quick scan complete: {count:,} files; {len(changes):,} differences')
         return changes
 
 
-def digest(path: Path, cancel: threading.Event, on_bytes=None) -> tuple[int, int, str, str]:
+def digest(path: Path, cancel: threading.Event, on_bytes=None, *, sink=None) -> tuple[int, int, str, str]:
     """SHA-256 and CRC32 in the same streaming read; detect writes during hashing."""
     before = path.stat()
     if not path.is_file():
@@ -327,6 +397,8 @@ def digest(path: Path, cancel: threading.Event, on_bytes=None) -> tuple[int, int
             b = stream.read(CHUNK)
             if not b:
                 break
+            if sink is not None:
+                sink.write(b)
             sha.update(b)
             crc = zlib.crc32(b, crc)
             n += len(b)
@@ -386,6 +458,8 @@ def run_par(executable: str, args: list[str], cancel: threading.Event, emit: Cal
         if cancel.is_set():
             proc.kill()
             proc.wait()
+            worker.join()
+            proc.stdout.close()
             raise Cancelled('MultiPar was canceled')
         try:
             c = chunks.get(timeout=0.2)
@@ -430,7 +504,50 @@ def index_path(root: Path, conn, sid: str) -> Path:
     row = conn.execute('SELECT index_rel FROM sets WHERE id=? AND state=?', (sid, 'active')).fetchone()
     if row is None:
         raise SafetyError(f'Unknown or inactive PAR set: {sid}')
+    if row['index_rel'] != f'{META}/par2/{sid}/data.par2':
+        raise SafetyError(f'PAR set ID and index do not match for {sid}')
     return par_index_file(root, row['index_rel'])
+
+
+def checked_members(root, conn, sid):
+    index_path(root, conn, sid)
+    rec = conn.execute('SELECT * FROM sets WHERE id=?', (sid,)).fetchone()
+    members = active_set_members(conn, sid)
+    if (not members or len(members) != rec['file_count'] or
+            sum(r['size'] for r in members) != rec['total_bytes']):
+        raise SafetyError(f'Inconsistent membership in PAR set {sid}. Check inventory snapshots.')
+    for row in members:
+        file_path(root, row['path'])
+    return members
+
+
+def recovery_paths(root, index):
+    paths = {}
+    if index.parent.is_dir():
+        for entry in index.parent.iterdir():
+            if entry.suffix.lower() == '.par2':
+                path = file_path(root, entry.relative_to(root).as_posix(), allow_metadata=True)
+                if not stat.S_ISREG(path.stat().st_mode):
+                    raise SafetyError(f'Invalid recovery file {path}')
+                paths[entry.name] = path
+    return paths
+
+
+def recovery_problem(root, conn, rec, cancel, *, full=False):
+    index = index_path(root, conn, rec['id'])
+    if rec['total_bytes'] == 0:
+        return None
+    paths = recovery_paths(root, index)
+    if index.name not in paths or not any('.vol' in name.lower() for name in paths):
+        return 'Index or recovery volumes missing'
+    # Older sets have no recorded manifest. Never bless their current contents automatically.
+    for expected in conn.execute('SELECT * FROM recovery_files WHERE set_id=?', (rec['id'],)):
+        p = paths.get(expected['name'])
+        if not p or p.stat().st_size != expected['size']:
+            return f'Missing or resized recovery file {expected["name"]}'
+        if full and digest(p, cancel)[2] != expected['sha256']:
+            return f'Recovery checksum mismatch {p.name}'
+    return None
 
 
 def group_new_items(rows: list[tuple], opts: dict) -> list[tuple[str, list[tuple]]]:
@@ -476,10 +593,10 @@ def par_options(kind: str, rows: list[tuple], opts: dict) -> tuple[list[str], in
     return [f'/ss{slice_size}', f'/rn{recovery}'], pct
 
 
-def check_space(root: Path, total: int, kind: str, opts: dict, emit: Callable):
+def check_space(root: Path, total: int, kind: str, opts: dict, emit: Callable, largest: int = 0):
     pct = int(opts['small_pct'] if kind == 'small' else opts['large_pct'])
     # Early warning; actual cost depends on PAR2 slice rounding and file count.
-    expected = int(total * (pct / 100) * 1.2 + 8 * MIB)
+    expected = int(max(total * pct / 100, largest if kind == "small" else 0) * 1.25 + 8 * MIB)
     free = shutil.disk_usage(root).free
     if free < expected:
         raise SafetyError(f'Insufficient free space for recovery data: estimated {fmt_size(expected)}, '
@@ -490,12 +607,12 @@ def check_space(root: Path, total: int, kind: str, opts: dict, emit: Callable):
 
 def make_set(root: Path, conn, kind: str, incoming: list[tuple], old_sid: str | None,
              removed: set[str], opts: dict, exe: str, cancel: threading.Event, emit: Callable, meter=None):
-    """One fully verified PAR2 set, then atomic SQLite switch, then obsolete-set cleanup.
+    """One fully verified PAR2 set, then atomic SQLite switch, preserving retired sets.
 
     incoming are tuples (path,size,mtime_ns,sha256,crc32).
     """
     check_cancel(cancel)
-    old_members = active_set_members(conn, old_sid) if old_sid else []
+    old_members = checked_members(root, conn, old_sid) if old_sid else []
     updates = {r[0]: r for r in incoming}
     new_rows = []
     for old in old_members:
@@ -524,85 +641,90 @@ def make_set(root: Path, conn, kind: str, incoming: list[tuple], old_sid: str | 
     new_rows.sort(key=lambda x: x[0])
     # Preserve parity for already tracked files until switch has succeeded.
     new_sid = str(uuid.uuid4())
-    groupdir = root / META / 'par2' / new_sid
+    groupdir = metadata(root, 'par2/' + new_sid)
     index = groupdir / 'data.par2'
-    groupdir.mkdir(parents=True, exist_ok=False)
-    committed = False
-    try:
+    manifest = []
+    nonempty = [row for row in new_rows if row[1]]
+    pct = int(opts['small_pct'] if kind == 'small' else opts['large_pct'])
+    if nonempty:
+        groupdir.mkdir(exist_ok=False)
+        check_space(root, sum(x[1] for x in new_rows), kind, opts, emit, max(x[1] for x in new_rows))
+        opts_par, pct = par_options(kind, nonempty, opts)
+        filelist = groupdir / 'input-utf8.txt'
+        # PAR2 file-list path entries are relative to the selected data root.
+        with filelist.open('w', encoding='utf-8', newline='\n') as fh:
+            for rel, *_ in nonempty:
+                if '\n' in rel or '\r' in rel:
+                    raise SafetyError(f'Unsupported newline in filename: {rel!r}')
+                fh.write(rel.replace('/', '\\') + '\n')
+        emit('status', f'Creating {kind} PAR set: {len(new_rows)} files ({fmt_size(sum(x[1] for x in new_rows))})')
+        threads = thread_count(kind, opts)
+        args = ['c', *opts_par, f'/lc{threads}', '/fu', f'/d{root}', '/uo', str(index), str(filelist)]
+        emit('log', f'Create: {kind} set using {threads} MultiPar CPU threads')
+        code = run_par(exe, args, cancel, emit, meter, 'Creating PAR2 recovery data',
+                       sum(x[1] for x in new_rows))
+        if code != 0 or not index.is_file():
+            raise SafetyError(f'MultiPar CREATE failed (exit {code}); no inventory changes made')
+        if sum(x[1] for x in new_rows) > 0 and not list(groupdir.glob('*.vol*.par2')):
+            raise SafetyError('MultiPar created no recovery volumes. Refusing to mark files protected.')
+        # Input file-list must not be kept as source/parity artifact.
+        filelist.unlink(missing_ok=True)
+        # Detect file edits while MultiPar was producing protection.
+        for rel, size, mtime, sha, crc in new_rows:
+            st = file_path(root, rel).stat()
+            if st.st_size != size or st.st_mtime_ns != mtime:
+                raise SafetyError(f'Source changed while PAR set was built: {rel}; no changes committed')
+        emit('status', 'Verifying newly-created PAR set')
+        threads = thread_count(kind, opts)
+        code = run_par(exe, ['v', f'/lc{threads}', f'/d{root}', '/uo', str(index)],
+                       cancel, emit, meter, 'Verifying new PAR2 recovery data',
+                       sum(x[1] for x in new_rows))
+        if code != 0:
+            raise SafetyError(f'New PAR set did not verify (exit {code}); no inventory changes made')
+        for name, path in recovery_paths(root, index).items():
+            size, _, sha, _ = digest(path, cancel)
+            if not size:
+                raise SafetyError(f'Empty PAR2 file {name}')
+            manifest.append((new_sid, name, size, sha))
+        if not any('.vol' in r[1].lower() for r in manifest) or not any(r[1] == index.name for r in manifest):
+            raise SafetyError('Incomplete recovery set after verification')
+    if meter:
+        meter.begin('Rechecking source hashes', sum(r[1] for r in new_rows))
+    for rel, size, mtime, sha, crc in new_rows:
+        again = digest(file_path(root, rel), cancel, meter.step if meter else None)
+        if again != (size, mtime, sha, crc):
+            raise SafetyError(f'Source content changed during PAR creation: {rel}. Rescan.')
+    if meter:
+        meter.finish()
+    for old in old_members:
+        if old['path'] in removed:
+            require_missing(root, old['path'])
+    check_cancel(cancel)
+    with conn:
         if new_rows:
-            check_space(root, sum(x[1] for x in new_rows), kind, opts, emit)
-            opts_par, pct = par_options(kind, new_rows, opts)
-            filelist = groupdir / 'input-utf8.txt'
-            # PAR2 file-list path entries are relative to the selected data root.
-            with filelist.open('w', encoding='utf-8', newline='\n') as fh:
-                for rel, *_ in new_rows:
-                    if '\n' in rel or '\r' in rel:
-                        raise SafetyError(f'Unsupported newline in filename: {rel!r}')
-                    fh.write(rel.replace('/', '\\') + '\n')
-            emit('status', f'Creating {kind} PAR set: {len(new_rows)} files ({fmt_size(sum(x[1] for x in new_rows))})')
-            threads = thread_count(kind, opts)
-            args = ['c', *opts_par, f'/lc{threads}', '/fu', f'/d{root}', '/uo', str(index), str(filelist)]
-            emit('log', f'Create: {kind} set using {threads} MultiPar CPU threads')
-            code = run_par(exe, args, cancel, emit, meter, 'Creating PAR2 recovery data',
-                           sum(x[1] for x in new_rows))
-            if code != 0 or not index.is_file():
-                raise SafetyError(f'MultiPar CREATE failed (exit {code}); no inventory changes made')
-            if sum(x[1] for x in new_rows) > 0 and not list(groupdir.glob('*.vol*.par2')):
-                raise SafetyError('MultiPar created no recovery volumes. Refusing to mark files protected.')
-            # Input file-list must not be kept as source/parity artifact.
-            filelist.unlink(missing_ok=True)
-            # Detect file edits while MultiPar was producing protection.
-            for rel, size, mtime, sha, crc in new_rows:
-                st = file_path(root, rel).stat()
-                if st.st_size != size or st.st_mtime_ns != mtime:
-                    raise SafetyError(f'Source changed while PAR set was built: {rel}; no changes committed')
-            emit('status', 'Verifying newly-created PAR set')
-            threads = thread_count(kind, opts)
-            code = run_par(exe, ['v', f'/lc{threads}', f'/d{root}', '/uo', str(index)],
-                           cancel, emit, meter, 'Verifying new PAR2 recovery data',
-                           sum(x[1] for x in new_rows))
-            if code != 0:
-                raise SafetyError(f'New PAR set did not verify (exit {code}); no inventory changes made')
-            # Metadata (size/mtime) alone is insufficient: a write could restore
-            # its original timestamp while MultiPar/PAR2 was running.
-            emit('status', 'Rechecking SHA256 and CRC32 before approving the new baseline')
-            for rel, size, _mtime, sha, crc in new_rows:
-                check_cancel(cancel)
-                again = digest(file_path(root, rel), cancel,
-                               meter.step if meter is not None else None)
-                if again[0] != size or again[2] != sha or again[3] != crc:
-                    raise SafetyError(f'Source content changed during PAR creation: {rel}; '
-                                      'existing baseline and recovery files preserved')
-        else:
-            pct = int(opts['small_pct'] if kind == 'small' else opts['large_pct'])
-        with conn:
-            if new_rows:
-                conn.execute('INSERT INTO sets VALUES(?,?,?,?,?,?,?,?)',
-                             (new_sid, normalize(str(index.relative_to(root))), timestamp(),
-                              kind, pct, len(new_rows), sum(x[1] for x in new_rows), 'active'))
-            if old_sid:
-                conn.execute('DELETE FROM files WHERE set_id=?', (old_sid,))
-                conn.execute("UPDATE sets SET state='retired' WHERE id=?", (old_sid,))
-            if new_rows:
-                conn.executemany('''INSERT INTO files(path,size,mtime_ns,sha256,crc32,set_id,verified_at)
-                                  VALUES(?,?,?,?,?,?,?)''',
-                                 [(rel, size, mtime, sha, crc, new_sid, timestamp())
-                                  for rel, size, mtime, sha, crc in new_rows])
-            record_event(conn, 'protect', f'{len(new_rows)} in new set {new_sid}; old set {old_sid or "none"}')
-        committed = True
+            conn.execute('INSERT INTO sets VALUES(?,?,?,?,?,?,?,?)',
+                         (new_sid, normalize(str(index.relative_to(root))), timestamp(),
+                          kind, pct, len(new_rows), sum(x[1] for x in new_rows), 'active'))
         if old_sid:
-            old_folder = root / META / 'par2' / old_sid
-            try:
-                shutil.rmtree(old_folder)
-            except OSError as exc:
-                emit('log', f'Old retired PAR files kept (can remove later): {exc}')
-        if not new_rows:
-            shutil.rmtree(groupdir, ignore_errors=True)
-        emit('log', f'COMMITTED: {len(new_rows)} protected files; removed {len(old_members) - len(new_rows) if old_sid else 0} old entries')
-    except BaseException:
-        if not committed:
-            shutil.rmtree(groupdir, ignore_errors=True)
-        raise
+            conn.execute('DELETE FROM files WHERE set_id=?', (old_sid,))
+            conn.execute("UPDATE sets SET state='retired' WHERE id=?", (old_sid,))
+        if new_rows:
+            conn.executemany('''INSERT INTO files(path,size,mtime_ns,sha256,crc32,set_id,verified_at)
+                              VALUES(?,?,?,?,?,?,?)''',
+                             [(rel, size, mtime, sha, crc, new_sid, timestamp())
+                              for rel, size, mtime, sha, crc in new_rows])
+        record_event(conn, 'protect', f'{len(new_rows)} in new set {new_sid}; old set {old_sid or "none"}')
+        conn.executemany('INSERT INTO recovery_files VALUES(?,?,?,?)', manifest)
+    if old_sid:
+        emit('log', f'Retired set {old_sid} retained for manual review')
+    emit('log', f'COMMITTED: {len(new_rows)} files in inventory')
+
+
+def approved_digest(root, item, cancel, meter):
+    actual = digest(file_path(root, item.path), cancel, meter.step)
+    if actual[:2] != (item.size, item.scan_mtime):
+        raise SafetyError(f'Changed since scan: {item.path}. Rescan and review again.')
+    return (item.path, *actual)
 
 
 @exclusive_archive
@@ -612,6 +734,8 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
     deletions = [x for x in items if x.kind == 'MISSING' and x.selected]
     if not additions and not deletions:
         return {'done': 0}
+    require_origin(root, additions + deletions)
+    approved = {x.path: x for x in additions}
     to_remove = {x.path for x in deletions}
     with db(root) as conn:
         affected: dict[str, list[Item]] = {}
@@ -619,7 +743,7 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
         for item in additions:
             check_cancel(cancel)
             old = conn.execute('SELECT set_id FROM files WHERE path=?', (item.path,)).fetchone()
-            if item.kind == 'CHANGED' and not old:
+            if item.kind == 'CHANGED' and (not old or old['set_id'] != item.group):
                 raise SafetyError(f'Item no longer tracked: {item.path}. Rescan.')
             if item.kind == 'NEW' and old:
                 raise SafetyError(f'Item already tracked: {item.path}. Rescan.')
@@ -631,10 +755,9 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
                 fresh.append((item.path, item.size))
         for item in deletions:
             old = conn.execute('SELECT set_id FROM files WHERE path=?', (item.path,)).fetchone()
-            if not old:
+            if not old or old['set_id'] != item.group or item.scan_mtime is not None:
                 raise SafetyError(f'Deleted item no longer tracked: {item.path}. Rescan.')
-            if file_path(root, item.path).exists():
-                raise SafetyError(f'File has reappeared; deletion not applied: {item.path}')
+            require_missing(root, item.path)
             affected.setdefault(old['set_id'], [])
         # Estimate hashing, PAR2 create/verify, and final source re-hash.
         # An existing set is re-read to validate unchanged members before updating.
@@ -654,7 +777,7 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
         checkpoint = root / META / 'last_apply_state.json'
         def write_checkpoint(state):
             # Atomic replace; diagnostic only, NEVER replay approvals automatically.
-            tmp = checkpoint.with_name(checkpoint.name + '.tmp')
+            tmp = checkpoint.with_name(f'checkpoint-{uuid.uuid4().hex}.tmp')
             try:
                 tmp.write_text(json.dumps({'state': state, 'groups_committed': completed,
                              'updated_utc': timestamp(), 'requires_new_scan': True}, indent=2), encoding='utf-8')
@@ -672,7 +795,7 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
                 for item in changed:
                     emit('status', f'Hashing approved modification: {item.path}')
                     meter.begin('Hashing approved modification', item.size)
-                    hashed.append((item.path, *digest(file_path(root, item.path), cancel, meter.step)))
+                    hashed.append(approved_digest(root, item, cancel, meter))
                     meter.finish()
                 make_set(root, conn, oldset['kind'], hashed, sid, to_remove,
                          opts, exe, cancel, emit, meter)
@@ -686,7 +809,7 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
                     if conn.execute('SELECT 1 FROM files WHERE path=?', (rel,)).fetchone():
                         raise SafetyError(f'Already protected (rescan required): {rel}')
                     meter.begin('Hashing new file', _old_size)
-                    hashed.append((rel, *digest(file_path(root, rel), cancel, meter.step)))
+                    hashed.append(approved_digest(root, approved[rel], cancel, meter))
                     meter.finish()
                 # A file may have grown since Scan; prevent oversized small groups.
                 if kind == 'small' and (sum(x[1] for x in hashed) > int(opts['group_mb']) * MIB
@@ -706,13 +829,22 @@ def apply_changes(root: Path, items: list[Item], opts: dict, exe: str,
 
 def snapshot_db(root: Path, conn: sqlite3.Connection, emit: Callable):
     """3 rotating SQLite snapshots; snapshots stay on this drive (not offsite backups)."""
-    folder = root / META / 'snapshots'
-    folder.mkdir(exist_ok=True)
-    stamp = dt.datetime.now().strftime('%Y%m%d_%H%M%S')
+    folder = metadata(root, 'snapshots')
+    stamp = dt.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     target = folder / f'inventory_{stamp}.sqlite3'
-    with sqlite3.connect(target) as backup_conn:
-        conn.backup(backup_conn, pages=256, sleep=0.1)
-    for old in sorted(folder.glob('inventory_*.sqlite3'), reverse=True)[3:]:
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+            pending = Path(tmp.name)
+        with closing(sqlite3.connect(pending)) as backup_conn:
+            conn.backup(backup_conn, pages=256, sleep=0.1)
+        if target.exists():
+            raise FileExistsError(target)
+        pending.rename(target)
+    except (OSError, sqlite3.Error) as exc:
+        raise SafetyError(f'Changes committed, but inventory snapshot failed: {exc}') from exc
+    rotating = sorted(p for p in folder.iterdir() if re.fullmatch(
+        r'inventory_\d{8}_\d{6}(?:_\d{6})?\.sqlite3', p.name))
+    for old in rotating[:-3]:
         try:
             old.unlink()
         except OSError as ex:
@@ -724,7 +856,10 @@ def snapshot_db(root: Path, conn: sqlite3.Connection, emit: Callable):
 def crc_check(root: Path, cancel: threading.Event, emit: Callable) -> list[Item]:
     issues: list[Item] = []
     with db(root) as conn:
+        identity = archive_identity(root)
         n = conn.execute('SELECT COUNT(*) FROM files').fetchone()[0]
+        if n == 0:
+            raise SafetyError('No tracked files to verify. Run Scan and apply protection first.')
         bytes_to_check = conn.execute('SELECT COALESCE(SUM(size),0) FROM files').fetchone()[0]
         meter = progresslib.WorkMeter(bytes_to_check, emit, 'Checksum integrity check')
         ok = 0
@@ -739,7 +874,7 @@ def crc_check(root: Path, cancel: threading.Event, emit: Callable) -> list[Item]
                 size, mtime, sha, crc = digest(file_path(root, rel), cancel, meter.step)
                 if sha != row['sha256'] or crc != row['crc32'] or size != row['size']:
                     issue = Item('CORRUPT', rel, size, row['set_id'],
-                                 f'Expected SHA256 {row["sha256"][:16]}…; got {sha[:16]}…', True)
+                                 f'Expected SHA256 {row["sha256"][:16]}…; got {sha[:16]}…', True, archive=identity, observed_sha=sha)
                     issues.append(issue)
                     emit('issue', issue)
                 else:
@@ -748,9 +883,10 @@ def crc_check(root: Path, cancel: threading.Event, emit: Callable) -> list[Item]
                     conn.execute('UPDATE files SET size=?,mtime_ns=?,verified_at=? WHERE path=?',
                                  (size, mtime, timestamp(), rel))
             except (OSError, SafetyError) as exc:
-                issue = Item('UNREADABLE', rel, row['size'], row['set_id'], str(exc), True)
+                issue = Item('UNREADABLE', rel, row['size'], row['set_id'], str(exc), False, archive=identity)
                 if isinstance(exc, FileNotFoundError):
                     issue.kind = 'MISSING'
+                    issue.selected = True
                 issues.append(issue)
                 emit('issue', issue)
             meter.finish()
@@ -760,10 +896,10 @@ def crc_check(root: Path, cancel: threading.Event, emit: Callable) -> list[Item]
                     conn.commit()
         conn.commit()
         for rec in conn.execute("SELECT * FROM sets WHERE state='active'"):
-            idx = par_index_file(root, rec['index_rel'])
-            if not idx.exists() or not list(idx.parent.glob('*.vol*.par2')):
+            problem = recovery_problem(root, conn, rec, cancel)
+            if problem:
                 issue = Item('PAR_MISSING', f'[PAR set {rec["id"]}]', rec['total_bytes'], rec['id'],
-                             'Index or recovery-volume files missing. Check/rebuild manually.', False)
+                             problem, False, archive=identity)
                 issues.append(issue)
                 emit('issue', issue)
         record_event(conn, 'checksum', f'{total} checked; {len(issues)} issues')
@@ -776,15 +912,21 @@ def crc_check(root: Path, cancel: threading.Event, emit: Callable) -> list[Item]
 def verify_all_par(root: Path, exe: str, cancel: threading.Event, emit: Callable, threads: dict | None = None) -> list[Item]:
     issues = []
     with db(root) as conn:
+        identity = archive_identity(root)
         sets = conn.execute("SELECT * FROM sets WHERE state='active' ORDER BY created").fetchall()
+        if not sets:
+            raise SafetyError('No active recovery sets. Run Scan and apply protection first.')
         meter = progresslib.WorkMeter(sum(r['total_bytes'] for r in sets), emit, 'MultiPar recovery verification')
         for i, row in enumerate(sets, 1):
             check_cancel(cancel)
             emit('status', f'Checking PAR recovery set {i}/{len(sets)}')
-            index = par_index_file(root, row['index_rel'])
-            if not index.exists():
+            index = index_path(root, conn, row['id'])
+            if not row['total_bytes']:
+                continue
+            problem = recovery_problem(root, conn, row, cancel, full=True)
+            if problem:
                 issue = Item('PAR_MISSING', f'[PAR set {row["id"]}]', group=row['id'],
-                             detail='Recovery index is missing', selected=False)
+                             detail=problem, selected=False, archive=identity)
                 issues.append(issue)
                 emit('issue', issue)
                 meter.begin('Missing recovery index', row['total_bytes'])
@@ -795,40 +937,11 @@ def verify_all_par(root: Path, exe: str, cancel: threading.Event, emit: Callable
                            cancel, emit, meter, f'Verify PAR set {i}/{len(sets)}', row['total_bytes'])
             if code != 0:
                 issue = Item('PAR_VERIFY', f'[PAR set {row["id"]}]', group=row['id'],
-                             detail=f'MultiPar returned {code}; sources/parity need attention', selected=False)
+                             detail=f'MultiPar returned {code}; sources/parity need attention', selected=False, archive=identity)
                 issues.append(issue)
                 emit('issue', issue)
         meter.done()
     return issues
-
-
-def quarantine_new_backups(root: Path, before: dict[str, set[str]], emit: Callable) -> list[str]:
-    """Move newly created damaged-original copies into unique quarantine paths.
-
-    Return failures. A quarantine error must never be mistaken for full success.
-    """
-    destroot = root / META / 'quarantine' / (dt.datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8])
-    failures = []
-    for rel, known in before.items():
-        source = file_path(root, rel)
-        base = source.name
-        try:
-            for sibling in source.parent.iterdir():
-                if not sibling.is_file() or not sibling.name.startswith(base + '.'):
-                    continue
-                suffix = sibling.name[len(base) + 1:]
-                if not suffix.isdecimal() or sibling.name in known:
-                    continue
-                target = destroot.joinpath(*rel.split('/')).with_name(base + '.' + suffix)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    target = target.with_name(target.name + '_' + uuid.uuid4().hex[:8])
-                shutil.move(str(sibling), str(target))
-                emit('log', f'Damaged original preserved in quarantine: {target}')
-        except OSError as exc:
-            failures.append(f'{rel}: {exc}')
-            emit('log', f'QUARANTINE ERROR: {rel}: {exc} — inspect archive manually')
-    return failures
 
 
 def list_orphan_par_dirs(root: Path) -> list[Path]:
@@ -836,116 +949,178 @@ def list_orphan_par_dirs(root: Path) -> list[Path]:
 
     Uncommitted directories can be useful for recovery after power failure.
     """
-    par = root / META / 'par2'
+    par = metadata(root, 'par2')
     if not par.is_dir() or not (root / META / 'inventory.sqlite3').is_file():
         return []
     with db(root, initialize=False) as conn:
-        ids = {r[0] for r in conn.execute('SELECT id FROM sets')}
+        ids = {r[0] for r in conn.execute("SELECT id FROM sets WHERE state='active'")}
     return sorted(p for p in par.iterdir() if p.is_dir() and p.name not in ids)
 
 
 def multipar_can_attempt_repair(code: int) -> bool:
     """MultiPar verify returns bit flags, not Linux par2 numeric statuses."""
-    if code < 0 or code & (1 | 2 | 8 | 256):
-        return False
-    return True  # Return 0 is harmless; post-repair SHA256 is authoritative.
+    # par2j documents 140 (128 | 8 | 4) as 'repair may be possible'.
+    return code == 0 or (0 < code <= 255 and code & 15 in (4, 12) and
+                         bool(code & (32 | 64 | 128)) and not code & 16 and
+                         (not code & 8 or bool(code & 128)))
 
 
 def multipar_repair_command_ok(code: int) -> bool:
-    # 16 = repair succeeded; 16|4 = repair failed. Fatal/cancel/incomplete fail.
-    return code >= 0 and not (code & (1 | 2 | 4 | 8 | 256))
+    return code in (0, 16)
+
+
+def copy_checked(source, dest, cancel, on_bytes=None):
+    """Create exclusively. A failed copy can never replace an existing file."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open('xb') as out:
+        result = digest(source, cancel, on_bytes, sink=out)
+        out.flush()
+        os.fsync(out.fileno())
+    return result
+
+
+def require_observation(root, row, issue, cancel, dest=None, meter=None):
+    rel = row['path']
+    if issue and issue.kind == 'MISSING':
+        require_missing(root, rel)
+        return
+    path = file_path(root, rel)
+    expected = issue.observed_sha if issue else row['sha256']
+    if not expected:
+        raise SafetyError(f'No readable checksum for {rel}. Resolve read errors and run CRC again.')
+    if issue and path.stat().st_nlink != 1:
+        raise SafetyError(f'Repair would break a hard link for {rel}. Inspect manually.')
+    if dest is not None:
+        actual = copy_checked(path, dest, cancel, meter.step)
+    else:
+        actual = digest(path, cancel)
+    if actual[2] != expected:
+        raise SafetyError(f'File changed since checksum check: {rel}. Run CRC again.')
+
+
+def require_baseline(path, row, cancel, meter):
+    size, mtime, sha, crc = digest(path, cancel, meter.step)
+    if (size, sha, crc) != (row['size'], row['sha256'], row['crc32']):
+        raise SafetyError(f'Repair checksum mismatch for {row["path"]}. Check the group again.')
+    return mtime
+
+
+def install_repairs(root, stage, members, chosen, cancel, emit, meter):
+    # Verify the entire set before changing any live path, including good siblings.
+    for row in members:
+        require_baseline(file_path(stage, row['path']), row, cancel, meter)
+    originals = metadata(root, 'quarantine/' + uuid.uuid4().hex)
+    for row in members:
+        rel = row['path']
+        issue = chosen.get(rel)
+        if issue and issue.kind == 'CORRUPT':
+            backup = originals.joinpath(*rel.split('/'))
+            backup = backup.with_name(backup.name + '.1')
+            copy_checked(file_path(root, rel), backup, cancel)
+            if digest(backup, cancel)[2] != issue.observed_sha:
+                raise SafetyError(f'Quarantine verification failed for {rel}. Run CRC again.')
+            emit('log', f'Damaged original preserved in quarantine: {backup}')
+    for row in members:
+        require_observation(root, row, chosen.get(row['path']), cancel)
+    check_cancel(cancel)
+    for row in members:
+        rel = row['path']
+        if rel not in chosen:
+            continue
+        issue = chosen[rel]
+        recovered = file_path(stage, rel)
+        target = file_path(root, rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if issue.kind == 'MISSING':
+            # No-clobber even if another program created this file after our check.
+            if os.name == 'nt':
+                recovered.rename(target)
+            else:
+                os.link(recovered, target)
+        else:
+            require_observation(root, row, issue, cancel)
+            os.replace(recovered, target)
+        emit('log', f'Installed verified repair for {rel}')
+    return [(require_baseline(file_path(root, r['path']), r, cancel, meter),
+             timestamp(), r['path']) for r in members]
+
+
+def stage_repair(root, stage, members, chosen, rec, index, exe, cancel, emit, threads, meter):
+    size = rec['total_bytes']
+    meter.begin('Copying and checking group before repair', size)
+    for row in members:
+        check_cancel(cancel)
+        rel = row['path']
+        dest = file_path(stage, rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        issue = chosen.get(rel)
+        require_observation(root, row, issue, cancel, dest, meter)
+        if not row['size'] and issue:
+            dest.write_bytes(b'')
+    meter.finish()
+    if any(r['size'] and r['path'] in chosen for r in members):
+        recovery_paths(root, index)  # Reject linked parity before invoking the engine.
+        if not index.is_file():
+            raise SafetyError('Missing PAR index')
+        for mode, phase in [('v', 'Verifying staged files'), ('r', 'Repairing staged files')]:
+            check_cancel(cancel)
+            n = thread_count(rec['kind'], threads)
+            args = [mode, f'/lc{n}', f'/d{stage}', '/uo', str(index)]
+            code = run_par(exe, args, cancel, emit, meter, phase, size)
+            ok = multipar_can_attempt_repair(code) if mode == 'v' else multipar_repair_command_ok(code)
+            if not ok:
+                raise SafetyError(f'PAR {mode} returned {code}. Recovery incomplete.')
+    else:
+        meter.begin('Restoring empty files from inventory', 2 * size)
+        meter.finish()
+    meter.begin('Checking staged and installed files', 2 * size)
+    return install_repairs(root, stage, members, chosen, cancel, emit, meter)
 
 
 @exclusive_archive
 def repair_selected(root: Path, issues: list[Item], exe: str,
                     cancel: threading.Event, emit: Callable, threads: dict | None = None) -> list[Item]:
-    """Repairs complete sets, only when all known corrupt/missing members are selected."""
-    selected = [x for x in issues if x.selected and x.kind in ('CORRUPT', 'MISSING', 'UNREADABLE')]
-    if not selected:
-        return issues
-    groups = {x.group for x in selected}
-    for sid in groups:
-        unselected = [x.path for x in issues if x.group == sid and not x.selected
-                      and x.kind in ('CORRUPT', 'MISSING', 'UNREADABLE')]
-        if unselected:
-            raise SafetyError('A PAR set includes unchecked bad files. Select ALL bad files in the same '
-                              f'group, or skip the whole group. First unchecked file: {unselected[0]}')
+    """The PAR engine writes to disposable copies. Publish only approved, verified files."""
+    chosen = collections.defaultdict(dict)
+    damaged = [x for x in issues if x.kind in ('CORRUPT', 'MISSING', 'UNREADABLE')]
+    require_origin(root, [x for x in damaged if x.selected])
+    for item in damaged:
+        if item.selected:
+            if item.kind == 'UNREADABLE' or item.scan_mtime is not None:
+                raise SafetyError('Run a full checksum check and resolve any read errors first.')
+            chosen[item.group][item.path] = item
+    for item in damaged:
+        if item.group in chosen and not item.selected:
+            raise SafetyError(f'Unchecked bad file in selected group: {item.path}')
     repaired = set()
     with db(root) as conn:
-        sizes = {sid: conn.execute('SELECT total_bytes FROM sets WHERE id=?', (sid,)).fetchone()['total_bytes']
-                 for sid in groups}
-        meter = progresslib.WorkMeter(sum(3 * size for size in sizes.values()), emit, 'MultiPar repair')
-        for sid in sorted(groups):
+        records = {}
+        for sid, approved in chosen.items():
+            members = checked_members(root, conn, sid)
+            if set(approved).difference(r['path'] for r in members):
+                raise SafetyError('Stale repair selection. Run CRC again.')
+            records[sid] = conn.execute('SELECT * FROM sets WHERE id=?', (sid,)).fetchone()
+        meter = progresslib.WorkMeter(sum(5 * r['total_bytes'] for r in records.values()), emit, 'Repair')
+        for sid, rec in records.items():
             check_cancel(cancel)
-            members = active_set_members(conn, sid)
-            index = index_path(root, conn, sid)
-            if not index.is_file():
-                emit('log', f'Cannot repair set {sid}: index PAR2 missing')
-                meter.begin('Missing recovery index', sizes[sid] * 3)
-                meter.finish()
-                continue
-            set_kind = conn.execute('SELECT kind FROM sets WHERE id=?', (sid,)).fetchone()['kind']
-            nthreads = thread_count(set_kind, threads)
-            emit('status', f'Verifying PAR set {sid} before repair ({nthreads} CPU threads)')
-            code = run_par(exe, ['v', f'/lc{nthreads}', f'/d{root}', '/uo', str(index)], cancel, emit,
-                           meter, 'Pre-repair PAR verification', sizes[sid])
-            if not multipar_can_attempt_repair(code):
-                emit('log', f'PAR set {sid} appears unrecoverable/incomplete (code {code}); skipped')
-                meter.begin('Skipped unrecoverable repair/rehash', 2 * sizes[sid])
-                meter.finish()
-                continue
-            # Snapshot sibling filenames to safely relocate MultiPar's /b originals.
-            backups_before = {}
-            for r in members:
-                p = file_path(root, r['path'])
-                try:
-                    backups_before[r['path']] = {s.name for s in p.parent.iterdir()
-                                                   if s.is_file() and s.name.startswith(p.name + '.')}
-                except OSError as exc:
-                    raise SafetyError(f'Cannot inspect damaged-original backups for {r["path"]}; '
-                                      f'repair stopped: {exc}') from exc
-            emit('status', f'Repairing PAR set {sid}; MultiPar keeps damaged originals with /b')
-            nthreads = thread_count(set_kind, threads)
-            code = run_par(exe, ['r', '/b', f'/lc{nthreads}', f'/d{root}', '/uo', str(index)],
-                           cancel, emit, meter, 'Repairing selected PAR group', sizes[sid])
-            quarantine_errors = quarantine_new_backups(root, backups_before, emit)
-            if not multipar_repair_command_ok(code):
-                emit('log', f'Repair command failed/incomplete (code {code}); verify files manually')
-                meter.begin('Skipped post-repair rehash', sizes[sid])
-                meter.finish()
-                continue
-            all_good = True
-            meter.begin('SHA256 check of repaired PAR group', sizes[sid])
-            for r in members:
-                check_cancel(cancel)
-                try:
-                    size, mt, sha, crc = digest(file_path(root, r['path']), cancel, meter.step)
-                    if size != r['size'] or sha != r['sha256'] or crc != r['crc32']:
-                        all_good = False
-                        emit('log', f'POST-REPAIR HASH MISMATCH: {r["path"]}')
-                    else:
-                        conn.execute('UPDATE files SET mtime_ns=?,verified_at=? WHERE path=?',
-                                     (mt, timestamp(), r['path']))
-                except OSError as exc:
-                    all_good = False
-                    emit('log', f'POST-REPAIR UNREADABLE {r["path"]}: {exc}')
-                    meter.step(r['size'])
-            meter.finish()
-            conn.commit()
-            if all_good and not quarantine_errors:
+            members = checked_members(root, conn, sid)
+            start = meter.completed
+            try:
+                # The working tree must be on the destination volume for atomic installation.
+                with tempfile.TemporaryDirectory(prefix='repair-', dir=metadata(root)) as tmp:
+                    updates = stage_repair(root, Path(tmp), members, chosen[sid], rec,
+                                           index_path(root, conn, sid), exe, cancel, emit, threads, meter)
+                with conn:
+                    conn.executemany('UPDATE files SET mtime_ns=?,verified_at=? WHERE path=?', updates)
+                    record_event(conn, 'repair', f'Repaired/verified set {sid}')
                 repaired.add(sid)
-                record_event(conn, 'repair', f'Repaired/verified set {sid}')
                 emit('log', f'REPAIRED and SHA256 verified all files in set {sid}')
-            elif quarantine_errors:
-                emit('log', f'WARNING: set {sid} hashes are OK but damaged-original quarantine failed; '
-                            'issue retained for manual inspection')
-            else:
-                emit('log', f'WARNING: set {sid} still has damaged/missing files')
+            except (OSError, SafetyError) as exc:
+                emit('log', f'REPAIR INCOMPLETE for {sid}. {exc} Check files and run CRC again.')
+                meter.begin('Skipped remaining work', 5 * rec['total_bytes'] - (meter.completed - start))
+            meter.finish()
         meter.done()
-    # Only clear issues of PAR sets confirmed fully intact after repair.
     return [x for x in issues if x.group not in repaired or x.kind.startswith('PAR_')]
-
-
 
 
 @exclusive_archive
@@ -953,15 +1128,18 @@ def rebuild_par(root: Path, issues: list[Item], opts: dict, exe: str,
                 cancel: threading.Event, emit: Callable) -> dict:
     """Recreates missing/bad parity ONLY if every member matches approved SHA256.
 
-    Contents are not rebaselined, and old parity isn't purged until new set verifies.
+    Retain the original baseline and retired parity.
     """
     groups = {x.group for x in issues if x.selected and x.kind.startswith('PAR_')}
     if not groups:
         return {'done': 0}
+    require_origin(root, [x for x in issues if x.selected and x.group in groups])
     with db(root) as conn:
+        for sid in groups:
+            checked_members(root, conn, sid)
         sizes = {sid: conn.execute('SELECT total_bytes FROM sets WHERE id=?', (sid,)).fetchone()['total_bytes']
                  for sid in groups}
-        meter = progresslib.WorkMeter(sum(3 * size for size in sizes.values()), emit, 'Rebuilding recovery data')
+        meter = progresslib.WorkMeter(sum(4 * size for size in sizes.values()), emit, 'Rebuilding recovery data')
         n = 0
         for sid in sorted(groups):
             check_cancel(cancel)
@@ -988,7 +1166,7 @@ def selftest(exe: str, cancel: threading.Event, emit: Callable) -> dict:
         src.parent.mkdir(parents=True, exist_ok=True)
         expected = ('Žltý text + príloha\n' * 3000).encode('utf-8')
         src.write_bytes(expected)
-        (root / 'another text.txt').write_bytes(b'second file' * 1000)
+        (src.parent / 'another text.txt').write_bytes(b'second file' * 1000)
         emit('log', 'SELF-TEST: Create a multi-file PAR set with Unicode filenames')
         changes = scan_changes(root, cancel, emit)
         apply_changes(root, changes, opts, exe, cancel, emit)
@@ -1015,10 +1193,10 @@ def compare_inventories(root_a: Path, root_b: Path, cancel: threading.Event,
     if root_a.resolve() == root_b.resolve():
         raise SafetyError('Choose two different folders/drives to compare.')
     for label, folder in [('primary', root_a), ('mirror', root_b)]:
-        if not (folder / META / 'inventory.sqlite3').is_file():
+        if not metadata(folder, 'inventory.sqlite3').is_file():
             raise SafetyError(f'No inventory in {label}: {folder}. Scan/protect that archive first.')
-    with db(root_a, initialize=False) as a, db(root_b, initialize=False) as b:
-        a.execute('ATTACH DATABASE ? AS other', (str(root_b / META / 'inventory.sqlite3'),))
+    with db(root_a, initialize=False) as a, db(root_b, initialize=False):
+        a.execute('ATTACH DATABASE ? AS other', (metadata(root_b, 'inventory.sqlite3').as_uri() + '?mode=ro',))
         rows = a.execute('''SELECT a.path AS p1, b.path AS p2, a.sha256 AS h1, b.sha256 AS h2,
                        a.size AS s1, b.size AS s2
                        FROM main.files a LEFT JOIN other.files b ON a.path=b.path

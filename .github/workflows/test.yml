@@ -1,0 +1,41 @@
+name: Test backup and restore
+on:
+  push:
+    branches: [main, verify-v1.3.0]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  debian:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends python3 python3-tk par2
+      - run: python3 -m unittest discover -s Debian/tests -v
+      - name: Real Debian recovery
+        working-directory: Debian/src
+        run: python3 -c 'import engine, threading; print(engine.selftest("/usr/bin/par2", threading.Event(), print))'
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s Windows/tests -v
+      - name: Real MultiPar recovery
+        run: |
+          Invoke-WebRequest https://github.com/Yutaka-Sawada/MultiPar/releases/download/v1.3.3.6/MultiPar1336.zip -OutFile MultiPar.zip
+          if ((Get-FileHash MultiPar.zip).Hash -ne '7c60412d8ac2183afb1812ac145cbe0d0dce2a8156beaf917f65b1668a1fcc7b') { throw 'MultiPar checksum mismatch' }
+          Expand-Archive MultiPar.zip -DestinationPath MultiPar
+          python -c "import sys, threading, pathlib; sys.path.insert(0,'Windows'); import engine; print(engine.selftest(str(pathlib.Path('MultiPar/par2j64.exe').resolve()), threading.Event(), print))"

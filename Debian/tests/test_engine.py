@@ -5,14 +5,15 @@ import tempfile
 import threading
 import unittest
 
-sys.path.insert(0, str(Path(__file__).parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import engine
+import fake_cli
 
 MOCK = str(Path(__file__).with_name('fake_par2.py'))
 OPTS = dict(small_pct=12, large_pct=8, small_mb=1, group_mb=16, max_files=50)
 
 
-class ParityKeeperTests(unittest.TestCase):
+class ParityKeeperTests(fake_cli.FakeCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -113,7 +114,7 @@ if __name__ == '__main__':
     unittest.main()
 
 
-class NativePar2SpecificTests(unittest.TestCase):
+class NativePar2SpecificTests(fake_cli.FakeCase):
     def test_par2_uses_linux_flags(self):
         self.assertEqual(engine.par_options('large', [('video.mp4', 1_000_000)], OPTS)[0], ['-r8'])
         args, pct = engine.par_options('small', [('photo.jpg', 16_000), ('little.txt', 1000)], OPTS)

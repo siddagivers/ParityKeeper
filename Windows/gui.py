@@ -93,7 +93,7 @@ def find_multipar() -> str:
 class Window(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('ParityKeeper — Windows PAR2 Archive Guardian  |  v1.2')
+        self.title('ParityKeeper — Windows PAR2 Archive Guardian  |  v1.3.0')
         self.geometry('1250x875')
         self.minsize(940, 660)
         try:
@@ -145,6 +145,7 @@ class Window(tk.Tk):
         self.views = {}
         self.page_labels = {}
         self._build()
+        self.root_var.trace_add('write', self._clear_results)
         self.after(100, self._poll)
         self.protocol('WM_DELETE_WINDOW', self._close)
         if self.root_var.get():
@@ -216,6 +217,7 @@ class Window(tk.Tk):
         self._help(ttk.Button(head, text='Test MultiPar', command=self.test_par),
                    'Self-test using disposable files: create PAR2, verify, corrupt a file, repair, then verify SHA256 again. Does not touch your archive.').grid(row=2, column=3, padx=5, pady=(5, 0))
 
+        self.locations = [w for w in head.winfo_children() if isinstance(w, (ttk.Entry, ttk.Button))]
         prefs = ttk.LabelFrame(outer, text='Recovery settings (used for new/rebuilt sets only)', padding=7)
         prefs.pack(fill='x', pady=(8, 5))
         fields = [
@@ -279,7 +281,7 @@ class Window(tk.Tk):
         self._help(ttk.Label(statusbar, textvariable=self.status),
                    'Current operation stage or completion result.').pack(side='left', fill='x', expand=True)
         self._help(ttk.Button(statusbar, text='Review leftover PAR2', command=self.review_orphans),
-                   'Show PAR2 directories that have no inventory record, often left after an interrupted run. No files are deleted automatically.').pack(side='right', padx=5)
+                   'Show PAR2 directories that are retired or untracked, often left after an interrupted run. No files are deleted automatically.').pack(side='right', padx=5)
         self._help(ttk.Button(statusbar, text='Export current tab to CSV', command=self.export_csv),
                    "Save the selected tab\'s results (including paths and statuses) in a CSV report.").pack(side='right')
         self._help(ttk.Label(outer, textvariable=self.eta_label, foreground='#215a80'),
@@ -400,9 +402,17 @@ class Window(tk.Tk):
             return None
         return str(p)
 
+    def _clear_results(self, *_):
+        self.changes, self.issues, self.comparison = [], [], []
+        for key in self.trees:
+            self._display(key, [])
+        self.info.set('Run Scan or a full checksum check for this archive.')
+
     def _start(self, title: str, action, *args):
         if self.busy:
             return
+        if title in ('Apply changes', 'Rebuild PAR sets', 'Quick scan'):
+            self._clear_results()
         self.busy = True
         self.current_task = title
         self.latest_progress = None
@@ -416,7 +426,7 @@ class Window(tk.Tk):
         self.progress.configure(mode='indeterminate', value=0)
         self.progress.start(12)
         self.stop_btn.configure(state='normal')
-        for b in self.buttons:
+        for b in self.buttons + self.locations:
             b.configure(state='disabled')
         self._save()
         self._log(f'Thread limits: small groups {self.live_threads["small"]}; large files {self.live_threads["large"]} (MultiPar /lcN).')
@@ -464,6 +474,8 @@ class Window(tk.Tk):
                 elif kind == 'failed':
                     self._learn_rate()
                     self._idle()
+                    if self.current_task in ('Full checksum check', 'Verify recovery sets', 'Repair checked files'):
+                        self._clear_results()
                     self._log('STOPPED / ERROR: ' + value[0])
                     self.status.set(value[0])
                     if value[1]:
@@ -488,7 +500,7 @@ class Window(tk.Tk):
         self.progress.stop()
         self.stop_btn.configure(state='disabled')
         self._save()
-        for b in self.buttons:
+        for b in self.buttons + self.locations:
             b.configure(state='normal')
 
     def _refresh_stats(self):
@@ -657,11 +669,13 @@ class Window(tk.Tk):
                                     'PAR2 recovery volumes were checked for presence, not fully verified.\n'
                                     'Use Verify PAR sets to verify parity data.', parent=self)
         elif title == 'Repair checked files':
+            self._clear_results()
             self.issues = result
             self._display('issues', result)
             self.status.set(f'Repair completed. Remaining reported issues: {len(result)}')
             self._refresh_stats()
-            messagebox.showinfo('Repair finished', 'Review the activity log and remaining issues. '
+            notify = messagebox.showwarning if result else messagebox.showinfo
+            notify(f'Repair finished · {len(result)} issues remain', 'Review the activity log and remaining issues. '
                                 'Run a full CRC/SHA256 check again to confirm the entire archive.', parent=self)
         elif title == 'Verify recovery sets':
             # Parity scan doesn't erase earlier checksum results.
@@ -715,7 +729,7 @@ class Window(tk.Tk):
                         f'Estimated NEW PAR2 overhead: ~{engine.fmt_size(int(rough_par))}. '
                         f'Available on this disk: {engine.fmt_size(free)}.\n\n'
                         'Actual overhead may exceed the estimate, especially for small groups.\n'
-                        + self._estimate_text(3 * (new_bytes + sum(x.size for x in selected if x.kind == 'CHANGED')),
+                        + self._estimate_text(4 * (new_bytes + sum(x.size for x in selected if x.kind == 'CHANGED')),
                                               'Apply changes'))
         if rough_par * 1.2 > free:
             if not messagebox.askyesno('WARNING — insufficient estimated space',
@@ -727,7 +741,7 @@ class Window(tk.Tk):
             if not messagebox.askyesno('Critical: approve baseline update',
                                        f'New files: {n_new}\nModified file contents: {n_edit}\n'
                                        f'Intentionally deleted: {n_del}\n\n'
-                                       'Approving a missing file removes its INVENTORY entry only; '                                       'it does NOT delete disk files (already missing). '                                       'An accepted edit/deletion REPLACES prior PAR groups and checksum baselines. '
+                                       'Approving a missing file removes its INVENTORY entry only; '                                       'it does NOT delete disk files (already missing). '                                       'An accepted edit/deletion changes the active baseline. Retired PAR files stay on disk. '
                                        'Do NOT approve suspicious modifications or missing files caused by disk problems.\n\n' +
                                        estimate_msg + '\n\nHave you confirmed these changes are intentional?', parent=self):
                 return
@@ -771,7 +785,7 @@ class Window(tk.Tk):
         with engine.db(root, initialize=False) as conn:
             group_sizes = {row['id']: row['total_bytes'] for row in
                            conn.execute("SELECT id,total_bytes FROM sets WHERE state='active'")}
-        planned_work = 3 * sum(group_sizes.get(g, 0) for g in selected_groups)
+        planned_work = 5 * sum(group_sizes.get(g, 0) for g in selected_groups)
         if not messagebox.askyesno('Repair selected files',
                                    f'Repair {len(affected)} selected files from PAR2?\n'
                                    f'Affected recovery groups: {len(selected_groups)}. '
@@ -779,8 +793,9 @@ class Window(tk.Tk):
                                    f'{self._estimate_text(planned_work, "Repair checked files")}\n\n'
                                    'MultiPar repairs entire recovery GROUPS, not individual files. '
                                    'All damaged files in a chosen group must be selected.\n'
-                                   'Any modified files are restored to the saved baseline.\n'
-                                   'MultiPar uses /b and keeps damaged originals in .paritykeeper/quarantine.\n\n'
+                                   'Repair needs temporary disk space for the group and saved originals.\n'
+                                   'Only checked files are restored. Damaged originals are kept in '
+                                   '.paritykeeper/quarantine. Read errors must be resolved first.\n\n'
                                    'Run repair now?', parent=self):
             return
         payload = [engine.dataclasses.replace(x) for x in self.issues]
@@ -790,6 +805,9 @@ class Window(tk.Tk):
         root = self._folder()
         exe = self._exe()
         if not root or not exe:
+            return
+        if not (root / engine.META / 'inventory.sqlite3').is_file():
+            messagebox.showinfo('No inventory', 'Run Scan and apply protection first.')
             return
         with engine.db(root, initialize=False) as conn:
             count, total = conn.execute("SELECT COUNT(*),COALESCE(SUM(total_bytes),0) FROM sets WHERE state='active'").fetchone()
@@ -819,7 +837,7 @@ class Window(tk.Tk):
                                    f'Rebuild {len(selected)} PAR2 recovery sets?\n\n'
                                    'All source files MUST match the original saved SHA256. '
                                    'Otherwise the operation will refuse to proceed. '
-                                   'Old recovery files are replaced only after new recovery files verify.',
+                                   'Old PAR files stay on disk after rebuilding.',
                                    parent=self):
             return
         self._start('Rebuild PAR sets', engine.rebuild_par, root,
@@ -853,15 +871,15 @@ class Window(tk.Tk):
             return
         if not dirs:
             messagebox.showinfo('Leftover recovery data',
-                                'No untracked PAR2 directories were found. No files were changed.', parent=self)
+                                'No retired or untracked PAR2 directories were found. No files were changed.', parent=self)
             return
         text = '\n'.join(str(p) for p in dirs[:18])
-        messagebox.showwarning('Untracked PAR2 - review manually',
-                               f'{len(dirs)} directory(s) are not referenced in the inventory.\n\n'
+        messagebox.showwarning('Retired or untracked PAR2 - review manually',
+                               f'{len(dirs)} directory(s) are outside the active inventory.\n\n'
                                f'{text}\n\n'
                                'Nothing has been deleted. These may be useful after a crash; '
                                'inspect carefully before any manual cleanup.', parent=self)
-        self._log(f'Found {len(dirs)} untracked PAR2 folders (no automatic deletion).')
+        self._log(f'Found {len(dirs)} retired or untracked PAR2 folders (no automatic deletion).')
 
     def export_csv(self):
         key = ('changes', 'issues', 'comparison')[self.notebook.index('current')]

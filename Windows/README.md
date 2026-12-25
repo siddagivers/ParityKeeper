@@ -64,7 +64,7 @@ current creation process, or the next PAR2 group). It **cannot** retroactively
 change the thread count inside an already-running MultiPar process. Move a
 slider before starting work if you want a specific count for the first set.
 This uses MultiPar's documented `/lcN` option, which supports 1–32 threads;
-v1.1 intentionally restricts the UI to 1–10.
+ParityKeeper restricts the UI to 1–10.
 
 The progress area displays:
 
@@ -90,11 +90,6 @@ The progress area displays:
 control, or result table** for built-in help about what it does. The tooltip
 appears after approximately 0.65 seconds. This is especially important for
 Approving edited files and MISSING deletions.
-
-**Upgrading from v1.0:** extract v1.1 to another folder and run it normally.
-It reads the same `.paritykeeper\inventory.sqlite3` and PAR2 sets without
-converting or reimporting your archive; settings stored under `%APPDATA%`
-carry over. Do not run v1.0 and v1.1 against the same archive simultaneously.
 
 ### Understanding NEW, CHANGED and MISSING
 

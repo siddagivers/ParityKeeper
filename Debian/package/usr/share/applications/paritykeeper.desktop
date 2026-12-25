@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ParityKeeper
+GenericName=PAR2 Backup Integrity Manager
+Comment=Verify, protect and repair archive files with PAR2
+Exec=paritykeeper
+Icon=paritykeeper
+Terminal=false
+Categories=Utility;Archiving;
+StartupNotify=true

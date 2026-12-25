@@ -109,7 +109,7 @@ class SafetyV12Tests(fake_cli.FakeCase):
         orphan=self.root/engine.META/'par2'/'uncommitted'
         orphan.mkdir()
         (orphan/'valuable.par2').write_text('valuable')
-        self.assertIn(orphan,engine.list_orphan_par_dirs(self.root))
+        self.assertIn(orphan.resolve(),engine.list_orphan_par_dirs(self.root))
         self.assertTrue((orphan/'valuable.par2').exists())
 
     def test_engine_specific_exit_codes(self):

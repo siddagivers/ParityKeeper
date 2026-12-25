@@ -2,6 +2,7 @@ name: Test backup and restore
 on:
   push:
     branches: [main, verify-v1.3.0]
+    tags: ['v1.3.0']
   pull_request:
 permissions:
   contents: read
@@ -12,24 +13,36 @@ jobs:
     container: debian:bookworm
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: |
           apt-get update -qq
           apt-get install -y --no-install-recommends python3 python3-tk par2
       - run: python3 -m unittest discover -s Debian/tests -v
+      - name: Check and install the packaged code
+        run: |
+          python3 Debian/build_package.py
+          if [ -f dist/SHA256SUMS.txt ]; then
+            (cd dist && sha256sum --check SHA256SUMS.txt)
+          fi
+          dpkg-deb --info dist/paritykeeper_1.3.0-1_all.deb
+          dpkg -i dist/paritykeeper_1.3.0-1_all.deb
+          for name in engine gui progress; do
+            cmp "Debian/src/$name.py" "/usr/lib/paritykeeper/$name.py"
+          done
+          test -x /usr/bin/paritykeeper
       - name: Real Debian recovery
-        working-directory: Debian/src
+        working-directory: /usr/lib/paritykeeper
         run: python3 -c 'import engine, threading; print(engine.selftest("/usr/bin/par2", threading.Event(), print))'
   windows:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - run: python -m unittest discover -s Windows/tests -v
@@ -39,3 +52,38 @@ jobs:
           if ((Get-FileHash MultiPar.zip).Hash -ne '7c60412d8ac2183afb1812ac145cbe0d0dce2a8156beaf917f65b1668a1fcc7b') { throw 'MultiPar checksum mismatch' }
           Expand-Archive MultiPar.zip -DestinationPath MultiPar
           python -c "import sys, threading, pathlib; sys.path.insert(0,'Windows'); import engine; print(engine.selftest(str(pathlib.Path('MultiPar/par2j64.exe').resolve()), threading.Event(), print))"
+      - name: Build Windows executable
+        working-directory: Windows
+        run: |
+          python -m pip install pyinstaller==6.22.3
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name ParityKeeper gui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Windows/dist/ParityKeeper.exe
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/tags/v1.3.0' && github.event_name == 'push'
+    needs: [debian, windows]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: release
+      - name: Publish tested packages and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp dist/paritykeeper_1.3.0-1_all.deb Documentation/Backup_and_Restore_v1.3.0.md release/
+          git archive -o release/ParityKeeper-Windows-v1.3.0.zip HEAD Windows
+          git archive -o release/ParityKeeper-Debian-v1.3.0.zip HEAD Debian
+          cd release
+          sha256sum * > SHA256SUMS.txt
+          gh release create v1.3.0 --verify-tag --title "ParityKeeper v1.3.0" --notes-file ../Documentation/Release_v1.3.0.md ./*

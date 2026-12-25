@@ -1,0 +1,12 @@
+Package: paritykeeper
+Version: @VERSION@
+Architecture: all
+Maintainer: ParityKeeper Local Build <paritykeeper@localhost>
+Section: utils
+Priority: optional
+Depends: python3 (>= 3.10), python3-tk, par2
+Description: GUI to protect backup folders with PAR2 and SHA256/CRC32
+ ParityKeeper wraps par2cmdline with incremental folder tracking,
+ grouped parity, per-file corruption checks, selectable recovery,
+ configurable CPU threads and estimated time remaining.
+ PAR2 redundancy is not a replacement for a second backup.

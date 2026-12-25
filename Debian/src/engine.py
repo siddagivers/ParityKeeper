@@ -154,15 +154,20 @@ def open_db(root: Path, *, initialize: bool = True) -> sqlite3.Connection:
         raise SafetyError('Inventory missing. Check the drive and restore the inventory before continuing.')
     if inventory.is_file() and (inventory.stat().st_size == 0 or inventory.stat().st_nlink > 1):
         raise SafetyError('Inventory is empty or linked. Check the archive and its snapshots.')
-    mode = 'rwc' if initialize else 'ro'
+    exists = inventory.is_file()
+    mode = 'rwc' if initialize and not exists else ('rw' if initialize else 'ro')
     conn = sqlite3.connect(inventory.as_uri() + '?mode=' + mode, uri=True, timeout=60)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=60000')
-    if not initialize:
-        schema = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'").fetchone()
-        if not schema or 'COLLATE NOCASE' in schema[0].upper():
+    if exists:
+        tables = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
+        if not {'files', 'sets'} <= tables.keys():
             conn.close()
-            raise SafetyError('Missing or legacy inventory schema. Check the archive and run Scan first.')
+            raise SafetyError('Missing inventory tables. Check the drive and inventory snapshots.')
+        if not initialize and 'COLLATE NOCASE' in tables['files'].upper():
+            conn.close()
+            raise SafetyError('Legacy inventory schema. Run Scan first.')
+    if not initialize:
         return conn
     conn.execute('PRAGMA journal_mode=DELETE')
     conn.execute('PRAGMA synchronous=FULL')
@@ -208,7 +213,7 @@ def open_db(root: Path, *, initialize: bool = True) -> sqlite3.Connection:
     if 'COLLATE NOCASE' in schema.upper():
         snapshot_dir = meta / 'snapshots'
         snapshot_dir.mkdir(exist_ok=True)
-        backup_path = snapshot_dir / f'inventory_before_case_migration_{uuid.uuid4().hex}.sqlite3'
+        backup_path = snapshot_dir / f'inventory_before_case_migration_{uuid.uuid4().hex[:12]}.sqlite3'
         try:
             with closing(sqlite3.connect(backup_path)) as backup:
                 conn.backup(backup)
@@ -403,7 +408,8 @@ def digest(path: Path, cancel: threading.Event, on_bytes=None, *, sink=None) -> 
             if on_bytes is not None:
                 on_bytes(len(b))
     after = path.stat()
-    if (before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns or n != before.st_size):
+    if (before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns
+            or not os.path.samestat(before, after) or n != before.st_size):
         raise SafetyError(f'File changed during hashing: {path}')
     return after.st_size, after.st_mtime_ns, sha.hexdigest(), f'{crc & 0xffffffff:08X}'
 
@@ -645,8 +651,8 @@ def make_set(root: Path, conn, kind: str, incoming: list[tuple], old_sid: str | 
     nonempty = [row for row in new_rows if row[1]]
     pct = int(opts['small_pct'] if kind == 'small' else opts['large_pct'])
     if nonempty:
-        groupdir.mkdir(exist_ok=False)
         check_space(root, sum(x[1] for x in new_rows), kind, opts, emit, max(x[1] for x in new_rows))
+        groupdir.mkdir(exist_ok=False)
         opts_par, pct = par_options(kind, nonempty, opts)
         # Pass relative POSIX paths with -B<root>. Debian stable's par2 0.8.1
         # does not reliably support the newer @<file> list syntax, so we
@@ -921,11 +927,13 @@ def verify_all_par(root: Path, exe: str, cancel: threading.Event, emit: Callable
             check_cancel(cancel)
             emit('status', f'Checking PAR recovery set {i}/{len(sets)}')
             index = index_path(root, conn, row['id'])
+            checked_members(root, conn, row['id'])
             if not row['total_bytes']:
                 continue
             problem = recovery_problem(root, conn, row, cancel, full=True)
             if problem:
-                issue = Item('PAR_MISSING', f'[PAR set {row["id"]}]', group=row['id'],
+                status = 'PAR_VERIFY' if 'mismatch' in problem else 'PAR_MISSING'
+                issue = Item(status, f'[PAR set {row["id"]}]', group=row['id'],
                              detail=problem, selected=False, archive=identity)
                 issues.append(issue)
                 emit('issue', issue)
@@ -1180,7 +1188,16 @@ def selftest(exe: str, cancel: threading.Event, emit: Callable) -> dict:
             raise SafetyError('Self-test: PAR2 did not correctly restore original bytes')
         if crc_check(root, cancel, emit):
             raise SafetyError('Self-test: integrity still damaged after repair')
-        emit('log', 'SELF-TEST PASSED: create / verify / UTF-8 / detect corruption / repair / hash verify')
+        emit('log', 'SELF-TEST: Restore a missing file from the same group')
+        src.unlink()
+        missing = crc_check(root, cancel, emit)
+        if not any(x.kind == 'MISSING' and x.path == rel for x in missing):
+            raise SafetyError('Self-test failed to detect a missing file')
+        if repair_selected(root, missing, exe, cancel, emit) or src.read_bytes() != expected:
+            raise SafetyError('Self-test failed to recover a missing file')
+        if verify_all_par(root, exe, cancel, emit) or crc_check(root, cancel, emit):
+            raise SafetyError('Self-test failed final parity or checksum verification')
+        emit('log', 'SELF-TEST PASSED: create / verify / UTF-8 / corruption / missing file / hash verify')
         return {'passed': True}
 
 

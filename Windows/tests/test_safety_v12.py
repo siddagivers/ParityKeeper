@@ -109,11 +109,14 @@ class SafetyV12Tests(fake_cli.FakeCase):
         orphan=self.root/engine.META/'par2'/'uncommitted'
         orphan.mkdir()
         (orphan/'valuable.par2').write_text('valuable')
-        self.assertIn(orphan,engine.list_orphan_par_dirs(self.root))
+        self.assertIn(orphan.resolve(),engine.list_orphan_par_dirs(self.root))
         self.assertTrue((orphan/'valuable.par2').exists())
 
     def test_engine_specific_exit_codes(self):
         self.assertTrue(engine.multipar_can_attempt_repair(132))
+        self.assertTrue(engine.multipar_can_attempt_repair(140))
+        for code in (-1, 1, 2, 8, 12, 20, 256, 512):
+            self.assertFalse(engine.multipar_can_attempt_repair(code))
         self.assertFalse(engine.multipar_can_attempt_repair(268))
         self.assertTrue(engine.multipar_repair_command_ok(16))
         self.assertFalse(engine.multipar_repair_command_ok(20))
